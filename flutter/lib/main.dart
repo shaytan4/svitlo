@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -92,8 +93,61 @@ class ScheduleRow {
 
 // ─── Parsing ──────────────────────────────────────────────────────────────────
 
-/// Returns every "Години відключення" table on the page, in page order
+/// Cell text with whitespace collapsed; <p> blocks are separated by a space.
+String _cellText(dom.Element td) =>
+    _cellQueues(td).join(' ').split(RegExp(r'\s+')).join(' ');
+
+List<String> _cellQueues(dom.Element cell) {
+  final pTags = cell.querySelectorAll('p');
+  if (pTags.isNotEmpty) {
+    return pTags.map((p) => p.text.trim()).where((s) => s.isNotEmpty).toList();
+  }
+  return cell.text.trim().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
+}
+
+/// Builds schedule rows from a table: row 0 — time intervals, row 1 — queues.
+/// [skip] — number of leading label cells to ignore in each row.
+List<ScheduleRow> _tableRows(List<dom.Element> rows, int skip) {
+  final hours = rows[0].querySelectorAll('td').skip(skip).map(_cellText).toList();
+  final queues = rows[1].querySelectorAll('td').skip(skip).map(_cellQueues).toList();
+  return List.generate(hours.length, (i) {
+    return ScheduleRow(
+      hours: hours[i],
+      queues: i < queues.length ? queues[i] : [],
+    );
+  });
+}
+
+/// Returns every schedule table in [html], in page order
 /// (first — today, second — tomorrow, if published).
+///
+/// Method 1: tables whose first cell is "Години відключення".
+/// Method 2 (fallback): tables without the label, whose first row consists
+/// only of time intervals like "14-30 16-00".
+List<List<ScheduleRow>> parseScheduleTables(String html) {
+  final tables = html_parser.parse(html).querySelectorAll('table');
+
+  final labeled = <List<ScheduleRow>>[];
+  final unlabeled = <List<ScheduleRow>>[];
+
+  for (final table in tables) {
+    final rows = table.querySelectorAll('tr');
+    if (rows.length < 2) continue;
+    final tds0 = rows[0].querySelectorAll('td');
+    if (tds0.isEmpty) continue;
+
+    if (tds0[0].text.contains('Години відключення')) {
+      final parsed = _tableRows(rows, 1);
+      if (parsed.isNotEmpty) labeled.add(parsed);
+    } else if (tds0.every((td) => parseHourRange(_cellText(td)) != null)) {
+      unlabeled.add(_tableRows(rows, 0));
+    }
+  }
+
+  return labeled.isNotEmpty ? labeled : unlabeled;
+}
+
+/// Downloads the page and returns its schedule tables (see [parseScheduleTables]).
 Future<List<List<ScheduleRow>>> parseUZSchedule() async {
   final client = http.Client();
   try {
@@ -115,57 +169,7 @@ Future<List<List<ScheduleRow>>> parseUZSchedule() async {
     }
 
     final body = await response.stream.bytesToString();
-    final doc = html_parser.parse(body);
-
-    final tables = doc.querySelectorAll('table');
-    final result = <List<ScheduleRow>>[];
-
-    for (final table in tables) {
-      final rows = table.querySelectorAll('tr');
-      if (rows.length < 2) continue;
-
-      final firstCell = rows[0].querySelectorAll('td').isNotEmpty
-          ? rows[0].querySelectorAll('td')[0].text.trim()
-          : '';
-
-      if (!firstCell.contains('Години відключення')) continue;
-
-      List<String> hoursCells = [];
-      List<List<String>> queueCells = [];
-
-      // Row 0: time intervals (skip first cell)
-      final tds0 = rows[0].querySelectorAll('td');
-      for (int j = 1; j < tds0.length; j++) {
-        final text = tds0[j].text.split(RegExp(r'\s+')).where((s) => s.isNotEmpty).join(' ');
-        hoursCells.add(text);
-      }
-
-      // Row 1: queues per slot
-      final tds1 = rows[1].querySelectorAll('td');
-      for (int j = 1; j < tds1.length; j++) {
-        final cell = tds1[j];
-        final pTags = cell.querySelectorAll('p');
-        List<String> cellQueues;
-        if (pTags.isNotEmpty) {
-          cellQueues = pTags
-              .map((p) => p.text.trim())
-              .where((s) => s.isNotEmpty)
-              .toList();
-        } else {
-          cellQueues = cell.text.trim().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
-        }
-        queueCells.add(cellQueues);
-      }
-
-      if (hoursCells.isEmpty) continue;
-
-      result.add(List.generate(hoursCells.length, (i) {
-        return ScheduleRow(
-          hours: hoursCells[i],
-          queues: i < queueCells.length ? queueCells[i] : [],
-        );
-      }));
-    }
+    final result = parseScheduleTables(body);
 
     if (result.isEmpty) {
       throw Exception(tr('Не вдалося знайти таблицю з розкладом відключень',
@@ -209,12 +213,39 @@ bool isCurrentTimeInRange(String hours) {
   return cur >= range.$1 && cur < range.$2;
 }
 
-PowerStatus slotStatus(String selected, List<String> queues) {
-  return queues.contains(selected) ? PowerStatus.off : PowerStatus.light;
+final _queueRe = RegExp(r'^(\d+)\(([\d,\s]+)\)$');
+
+/// "1(1,2)" → (queue: "1", subs: {"1", "2"}), or null if not in that form.
+({String queue, Set<String> subs})? _splitQueue(String q) {
+  final m = _queueRe.firstMatch(q.trim());
+  if (m == null) return null;
+  final subs = m.group(2)!.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty);
+  return (queue: m.group(1)!, subs: subs.toSet());
+}
+
+/// Exact match, or — with [mergeSub] — same queue number with at least one
+/// common subqueue: "1(1,2)" matches "1(1)", "1(2)" and "1(1,2)".
+bool queueMatches(String selected, String q, {bool mergeSub = false}) {
+  if (q == selected) return true;
+  if (!mergeSub) return false;
+  final a = _splitQueue(selected);
+  final b = _splitQueue(q);
+  return a != null &&
+      b != null &&
+      a.queue == b.queue &&
+      a.subs.intersection(b.subs).isNotEmpty;
+}
+
+PowerStatus slotStatus(String selected, List<String> queues,
+    {bool mergeSub = false}) {
+  return queues.any((q) => queueMatches(selected, q, mergeSub: mergeSub))
+      ? PowerStatus.off
+      : PowerStatus.light;
 }
 
 ({PowerStatus status, int remainingSec, bool found}) currentSlotInfo(
-    String selected, List<ScheduleRow> rows) {
+    String selected, List<ScheduleRow> rows,
+    {bool mergeSub = false}) {
   final now = DateTime.now();
   final curMin = now.hour * 60 + now.minute;
   final curSec = now.second;
@@ -225,7 +256,7 @@ PowerStatus slotStatus(String selected, List<String> queues) {
     if (curMin >= range.$1 && curMin < range.$2) {
       final remaining = (range.$2 - curMin) * 60 - curSec;
       return (
-        status: slotStatus(selected, row.queues),
+        status: slotStatus(selected, row.queues, mergeSub: mergeSub),
         remainingSec: remaining,
         found: true,
       );
@@ -236,7 +267,8 @@ PowerStatus slotStatus(String selected, List<String> queues) {
 
 /// Merges adjacent slots (end of one == start of next) that have the same
 /// status for [selected] into a single slot.
-List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows) {
+List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows,
+    {bool mergeSub = false}) {
   final result = <ScheduleRow>[];
   for (final row in rows) {
     if (result.isNotEmpty) {
@@ -246,8 +278,8 @@ List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows) {
       if (a != null &&
           b != null &&
           a.$2 == b.$1 &&
-          slotStatus(selected, prev.queues) ==
-              slotStatus(selected, row.queues)) {
+          slotStatus(selected, prev.queues, mergeSub: mergeSub) ==
+              slotStatus(selected, row.queues, mergeSub: mergeSub)) {
         final start = prev.hours.trim().split(RegExp(r'\s+')).first;
         final end = row.hours.trim().split(RegExp(r'\s+')).last;
         result.last = ScheduleRow(hours: '$start $end', queues: prev.queues);
@@ -460,6 +492,7 @@ enum _Tab { today, tomorrow, settings }
 class _HomePageState extends State<HomePage> {
   static const String _prefsQueueKey = 'selectedQueue';
   static const String _prefsGroupKey = 'groupSlots';
+  static const String _prefsMergeSubKey = 'mergeSubqueues';
 
   List<ScheduleRow> _rows = [];
   List<ScheduleRow> _tomorrowRows = [];
@@ -469,6 +502,7 @@ class _HomePageState extends State<HomePage> {
   Object? _loadError;
   bool _loading = false;
   bool _groupSlots = false;
+  bool _mergeSub = false;
   _Tab _tab = _Tab.today;
 
   // Countdown state
@@ -587,27 +621,43 @@ class _HomePageState extends State<HomePage> {
     final prefs = await SharedPreferences.getInstance();
     final saved = prefs.getString(_prefsQueueKey);
     final group = prefs.getBool(_prefsGroupKey) ?? false;
+    final mergeSub = prefs.getBool(_prefsMergeSubKey) ?? false;
     if (!mounted) return;
     setState(() {
       if (saved != null) _selectedQueue = saved;
       _groupSlots = group;
+      _mergeSub = mergeSub;
     });
   }
 
   /// Rows as shown: merged into blocks when grouping is on.
   List<ScheduleRow> _view(List<ScheduleRow> rows) =>
-      _groupSlots ? groupRows(_selectedQueue, rows) : rows;
+      _groupSlots ? groupRows(_selectedQueue, rows, mergeSub: _mergeSub) : rows;
 
   void _setGroupSlots(bool value) {
     setState(() {
       _groupSlots = value;
-      final info = currentSlotInfo(_selectedQueue, _view(_rows));
+      final info = currentSlotInfo(_selectedQueue, _view(_rows),
+          mergeSub: _mergeSub);
       _countdownFound = info.found;
       _countdownStatus = info.found ? info.status : null;
       _remainingSec = info.remainingSec;
     });
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setBool(_prefsGroupKey, value));
+  }
+
+  void _setMergeSub(bool value) {
+    setState(() {
+      _mergeSub = value;
+      final info = currentSlotInfo(_selectedQueue, _view(_rows),
+          mergeSub: _mergeSub);
+      _countdownFound = info.found;
+      _countdownStatus = info.found ? info.status : null;
+      _remainingSec = info.remainingSec;
+    });
+    SharedPreferences.getInstance()
+        .then((prefs) => prefs.setBool(_prefsMergeSubKey, value));
   }
 
   @override
@@ -636,7 +686,8 @@ class _HomePageState extends State<HomePage> {
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (_rows.isEmpty) return;
-      final info = currentSlotInfo(_selectedQueue, _view(_rows));
+      final info = currentSlotInfo(_selectedQueue, _view(_rows),
+          mergeSub: _mergeSub);
       setState(() {
         _countdownFound = info.found;
         _countdownStatus = info.found ? info.status : null;
@@ -661,7 +712,8 @@ class _HomePageState extends State<HomePage> {
       final tomorrowRows = tables.length > 1 ? tables[1] : <ScheduleRow>[];
       final queues = collectQueues([...rows, ...tomorrowRows]);
 
-      final info = currentSlotInfo(_selectedQueue, _view(rows));
+      final info = currentSlotInfo(_selectedQueue, _view(rows),
+          mergeSub: _mergeSub);
 
       if (!mounted) return;
       setState(() {
@@ -692,7 +744,8 @@ class _HomePageState extends State<HomePage> {
   void _selectQueue(String q) {
     setState(() {
       _selectedQueue = q;
-      final info = currentSlotInfo(q, _view(_rows));
+      final info = currentSlotInfo(q, _view(_rows),
+          mergeSub: _mergeSub);
       _countdownFound = info.found;
       _countdownStatus = info.found ? info.status : null;
       _remainingSec = info.remainingSec;
@@ -912,7 +965,9 @@ class _HomePageState extends State<HomePage> {
     final options = {..._queues, _selectedQueue}.toList()..sort();
     final dark = themeMode.value == ThemeMode.dark;
     final ru = appLang.value == AppLang.ru;
-    return SingleChildScrollView(
+    // Builder: context below the Scaffold, so the bottom padding includes the
+    // floating bottom bar (extendBody) and the last card isn't hidden by it.
+    return Builder(builder: (context) => SingleChildScrollView(
       padding: EdgeInsets.fromLTRB(
           16, 14, 16, 16 + MediaQuery.paddingOf(context).bottom),
       child: Column(
@@ -938,6 +993,20 @@ class _HomePageState extends State<HomePage> {
                     () => _setGroupSlots(true)),
                 _chip(tr('Вимк.', 'Выкл.'), !_groupSlots,
                     () => _setGroupSlots(false)),
+              ],
+            ),
+          ]),
+          const SizedBox(height: 12),
+          _settingsCard(tr("Об'єднувати час підчерги",
+              'Объединять время подочереди'), [
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _chip(tr('Увімк.', 'Вкл.'), _mergeSub,
+                    () => _setMergeSub(true)),
+                _chip(tr('Вимк.', 'Выкл.'), !_mergeSub,
+                    () => _setMergeSub(false)),
               ],
             ),
           ]),
@@ -1002,11 +1071,16 @@ class _HomePageState extends State<HomePage> {
                       )
                     : const Icon(Icons.system_update_rounded),
                 label: Text(tr('Перевірити оновлення', 'Проверить обновления')),
+                style: ElevatedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(52),
+                  textStyle: const TextStyle(
+                      fontSize: 16, fontWeight: FontWeight.w700),
+                ),
               ),
           ]),
         ],
       ),
-    );
+    ));
   }
 
   Widget _settingsCard(String title, List<Widget> children) {
@@ -1222,6 +1296,7 @@ class _HomePageState extends State<HomePage> {
           child: _ScheduleListView(
             rows: rows,
             selectedQueue: _selectedQueue,
+            mergeSub: _mergeSub,
             currentIdx: currentIdx,
           ),
         ),
@@ -1264,6 +1339,7 @@ class _HomePageState extends State<HomePage> {
           child: _ScheduleListView(
             rows: _view(_tomorrowRows),
             selectedQueue: _selectedQueue,
+            mergeSub: _mergeSub,
             currentIdx: -1,
             highlightCurrent: false,
           ),
@@ -1278,12 +1354,14 @@ class _HomePageState extends State<HomePage> {
 class _ScheduleListView extends StatefulWidget {
   final List<ScheduleRow> rows;
   final String selectedQueue;
+  final bool mergeSub;
   final int currentIdx;
   final bool highlightCurrent;
 
   const _ScheduleListView({
     required this.rows,
     required this.selectedQueue,
+    required this.mergeSub,
     required this.currentIdx,
     this.highlightCurrent = true,
   });
@@ -1341,7 +1419,8 @@ class _ScheduleListViewState extends State<_ScheduleListView> {
       itemExtent: _cardHeight,
       itemBuilder: (_, i) {
         final row = widget.rows[i];
-        final status = slotStatus(widget.selectedQueue, row.queues);
+        final status = slotStatus(widget.selectedQueue, row.queues,
+            mergeSub: widget.mergeSub);
         final isCurrent =
             widget.highlightCurrent && isCurrentTimeInRange(row.hours);
         return _TimeCard(hours: row.hours, status: status, isCurrent: isCurrent);
