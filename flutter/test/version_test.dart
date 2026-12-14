@@ -59,6 +59,8 @@ void main() {
 <tr><td><p>1(1,2)</p><p>5(1)</p></td><td><p>6(2)</p></td></tr></table>
 <table><tr><td>Населений пункт</td><td>Назва вулиці</td></tr>
 <tr><td>Бориспіль</td><td>Привокзальна</td></tr></table>
+<table><tr><td>14-30 16-00</td><td>Примітка</td></tr>
+<tr><td>5(1)</td><td>x</td></tr></table>
 ''';
     final t = parseScheduleTables(html);
     expect(t.length, 1);
@@ -81,6 +83,12 @@ void main() {
     expect(queueMatches('1(1,2)', '11(1)', mergeSub: true), isFalse);
   });
 
+  test('slotStatus respects mergeSub', () {
+    expect(slotStatus('1(1,2)', ['1(2)']), PowerStatus.light);
+    expect(slotStatus('1(1,2)', ['1(2)'], mergeSub: true), PowerStatus.off);
+    expect(slotStatus('1(1)', ['1(2)'], mergeSub: true), PowerStatus.light);
+  });
+
   test('groupRows merges 1(2) and 1(1,2) slots when mergeSub is on', () {
     const rows = [
       ScheduleRow(hours: '16-00 18-00', queues: ['1(1,2)']),
@@ -91,6 +99,15 @@ void main() {
         ['16-00 18-00', '18-00 22-00']);
     expect(_hours(groupRows('1(1,2)', rows, mergeSub: true)),
         ['16-00 20-00', '20-00 22-00']);
+  });
+
+  test('groupRows does not merge across a gap even with mergeSub', () {
+    const rows = [
+      ScheduleRow(hours: '16-00 18-00', queues: ['1(1,2)']),
+      ScheduleRow(hours: '19-00 20-00', queues: ['1(2)']),
+    ];
+    expect(_hours(groupRows('1(1,2)', rows, mergeSub: true)),
+        ['16-00 18-00', '19-00 20-00']);
   });
 }
 
