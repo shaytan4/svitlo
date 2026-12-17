@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:svitlo/main.dart';
 
@@ -39,75 +41,79 @@ void main() {
     ];
     expect(_hours(groupRows('1(1,2)', rows)), ['08-00 10-00', '11-00 12-00']);
   });
-  test('parseScheduleTables: labeled tables (method 1)', () {
-    const html = '''
-<table><tr><td>Години відключення</td><td><p>08-00</p><p>10-00</p></td>
-<td><p>10-00</p><p>12-00</p></td></tr>
-<tr><td>Черги</td><td><p>1(1,2)</p><p>2(1)</p></td><td>3(1,2)</td></tr></table>
-<table><tr><td>14-00 16-00</td></tr><tr><td>5(1)</td></tr></table>
-''';
-    final t = parseScheduleTables(html);
-    expect(t.length, 1);
-    expect(_hours(t[0]), ['08-00 10-00', '10-00 12-00']);
-    expect(t[0][0].queues, ['1(1,2)', '2(1)']);
-    expect(t[0][1].queues, ['3(1,2)']);
+
+  test('slotsToRows fills the day with light gaps; 00:00 end is midnight', () {
+    final rows = slotsToRows(['07:00-14:00', '17:30-21:00', '23:30-00:00'], '1.1');
+    expect(_hours(rows), [
+      '00-00 07-00',
+      '07-00 14-00',
+      '14-00 17-30',
+      '17-30 21-00',
+      '21-00 23-30',
+      '23-30 24-00',
+    ]);
+    expect(rows.map((r) => slotStatus('1.1', r.queues)).toList(), [
+      PowerStatus.light,
+      PowerStatus.off,
+      PowerStatus.light,
+      PowerStatus.off,
+      PowerStatus.light,
+      PowerStatus.off,
+    ]);
+    expect(parseHourRange(rows.last.hours), (23 * 60 + 30, 24 * 60));
   });
 
-  test('parseScheduleTables: unlabeled tables (method 2 fallback)', () {
-    const html = '''
-<table><tr><td><p>14-30</p><p>16-00</p></td><td><p>16-00</p><p>18-00</p></td></tr>
-<tr><td><p>1(1,2)</p><p>5(1)</p></td><td><p>6(2)</p></td></tr></table>
-<table><tr><td>Населений пункт</td><td>Назва вулиці</td></tr>
-<tr><td>Бориспіль</td><td>Привокзальна</td></tr></table>
-<table><tr><td>14-30 16-00</td><td>Примітка</td></tr>
-<tr><td>5(1)</td><td>x</td></tr></table>
-''';
-    final t = parseScheduleTables(html);
-    expect(t.length, 1);
-    expect(_hours(t[0]), ['14-30 16-00', '16-00 18-00']);
-    expect(t[0][0].queues, ['1(1,2)', '5(1)']);
-    expect(t[0][1].queues, ['6(2)']);
+  test('slotsToRows: no slots — light all day; unsorted and overlapping', () {
+    expect(_hours(slotsToRows([], '1.1')), ['00-00 24-00']);
+    expect(_hours(slotsToRows(['10:00-12:00', '00:00-03:00', '11:00-13:00'], 'q')),
+        ['00-00 03-00', '03-00 10-00', '10-00 12-00', '12-00 13-00', '13-00 24-00']);
   });
 
-  test('parseScheduleTables: nothing found', () {
-    expect(parseScheduleTables('<table><tr><td>a</td></tr></table>'), isEmpty);
-  });
-  test('queueMatches: exact vs merged subqueues', () {
-    expect(queueMatches('1(1,2)', '1(2)'), isFalse);
-    expect(queueMatches('1(1,2)', '1(1,2)'), isTrue);
-    expect(queueMatches('1(1,2)', '1(2)', mergeSub: true), isTrue);
-    expect(queueMatches('1(1,2)', '1(1)', mergeSub: true), isTrue);
-    expect(queueMatches('1(2)', '1(1,2)', mergeSub: true), isTrue);
-    expect(queueMatches('1(1)', '1(2)', mergeSub: true), isFalse);
-    expect(queueMatches('1(1,2)', '2(1,2)', mergeSub: true), isFalse);
-    expect(queueMatches('1(1,2)', '11(1)', mergeSub: true), isFalse);
+  test('parseOutages picks today and tomorrow by weekday', () {
+    // Real /api/outages/search response (trimmed); 2026-12-17 is a Thursday.
+    final json = jsonDecode('''
+{"status":"queue_planned","address_type":"gpv","address_status":null,
+ "queue_status":"queue_planned","queues":[{"id":2006,"number":"1.1",
+ "outage_type":"planned","schedule":{"tuesday":["02:30-05:30","13:00-20:00",
+ "23:30-00:00"],"thursday":["07:00-14:00","17:30-21:00"],
+ "wednesday":["07:00-14:00","17:30-21:00"]},"rem":null}]}''');
+    final thu = parseOutages(json, DateTime(2026, 12, 17, 10));
+    expect(thu.queue, '1.1');
+    expect(thu.notice, isNull);
+    expect(_hours(thu.today),
+        ['00-00 07-00', '07-00 14-00', '14-00 17-30', '17-30 21-00', '21-00 24-00']);
+    expect(thu.tomorrow, isEmpty); // no Friday key — nothing planned
+
+    final wed = parseOutages(json, DateTime(2026, 12, 16, 10));
+    expect(_hours(wed.tomorrow), _hours(thu.today));
+
+    // Monday: no outages today, Tuesday tomorrow.
+    final mon = parseOutages(json, DateTime(2026, 12, 14));
+    expect(_hours(mon.today), ['00-00 24-00']);
+    expect(mon.tomorrow.first.hours, '00-00 02-30');
   });
 
-  test('slotStatus respects mergeSub', () {
-    expect(slotStatus('1(1,2)', ['1(2)']), PowerStatus.light);
-    expect(slotStatus('1(1,2)', ['1(2)'], mergeSub: true), PowerStatus.off);
-    expect(slotStatus('1(1)', ['1(2)'], mergeSub: true), PowerStatus.light);
+  test('parseOutages: region emergency and unknown address', () {
+    final e = parseOutages({'status': 'region_emergency', 'queues': []},
+        DateTime(2026, 12, 17));
+    expect(e.today, isEmpty);
+    expect(e.notice, isNotNull);
+
+    final none = parseOutages({'status': 'none', 'message': 'no_outages'},
+        DateTime(2026, 12, 17));
+    expect(none.queue, '');
+    expect(_hours(none.today), ['00-00 24-00']);
   });
 
-  test('groupRows merges 1(2) and 1(1,2) slots when mergeSub is on', () {
-    const rows = [
-      ScheduleRow(hours: '16-00 18-00', queues: ['1(1,2)']),
-      ScheduleRow(hours: '18-00 20-00', queues: ['1(2)']),
-      ScheduleRow(hours: '20-00 22-00', queues: ['3(1)']),
-    ];
-    expect(_hours(groupRows('1(1,2)', rows)),
-        ['16-00 18-00', '18-00 22-00']);
-    expect(_hours(groupRows('1(1,2)', rows, mergeSub: true)),
-        ['16-00 20-00', '20-00 22-00']);
-  });
-
-  test('groupRows does not merge across a gap even with mergeSub', () {
-    const rows = [
-      ScheduleRow(hours: '16-00 18-00', queues: ['1(1,2)']),
-      ScheduleRow(hours: '19-00 20-00', queues: ['1(2)']),
-    ];
-    expect(_hours(groupRows('1(1,2)', rows, mergeSub: true)),
-        ['16-00 18-00', '19-00 20-00']);
+  test('parseOutages: empty schedule encoded as a JSON list', () {
+    final r = parseOutages({
+      'queues': [
+        {'number': '2.1', 'schedule': [], 'rem': null}
+      ]
+    }, DateTime(2026, 12, 17));
+    expect(r.queue, '2.1');
+    expect(_hours(r.today), ['00-00 24-00']);
+    expect(r.tomorrow, isEmpty);
   });
 }
 

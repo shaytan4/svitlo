@@ -10,7 +10,6 @@ dependencies:
   flutter:
     sdk: flutter
   http: ^1.2.1
-  html: ^0.15.4
   url_launcher: ^6.3.3
   shared_preferences: ^2.5.6
 

@@ -4,17 +4,14 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:html/dom.dart' as dom;
-import 'package:html/parser.dart' as html_parser;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-const String _scheduleUrl =
-    'https://www.uz.gov.ua/about/activity/electropostachannia/'
-    'electro_consumers/temporary_shutdown/grafikiobmezhen/622296/';
+const String _siteUrl = 'https://energy.uz.gov.ua/outages';
+const String _apiBase = 'https://energy.uz.gov.ua/api/outages';
 
 const String _releasesApi =
     'https://api.github.com/repos/shaytan4/svitlo/releases/latest';
@@ -91,95 +88,201 @@ class ScheduleRow {
   const ScheduleRow({required this.hours, required this.queues});
 }
 
-// ─── Parsing ──────────────────────────────────────────────────────────────────
+// ─── API (energy.uz.gov.ua) ───────────────────────────────────────────────────
 
-/// Cell text with whitespace collapsed; <p> blocks are separated by a space.
-String _cellText(dom.Element td) =>
-    _cellQueues(td).join(' ').split(RegExp(r'\s+')).join(' ');
+/// Address the schedule is looked up for.
+class OutageAddress {
+  final int regionId;
+  final String region, city, street, house;
+  const OutageAddress({
+    required this.regionId,
+    required this.region,
+    required this.city,
+    required this.street,
+    required this.house,
+  });
 
-List<String> _cellQueues(dom.Element cell) {
-  final pTags = cell.querySelectorAll('p');
-  if (pTags.isNotEmpty) {
-    return pTags.map((p) => p.text.trim()).where((s) => s.isNotEmpty).toList();
-  }
-  return cell.text.trim().split(RegExp(r'\s+')).where((s) => s.isNotEmpty).toList();
+  Map<String, dynamic> toJson() => {
+        'regionId': regionId,
+        'region': region,
+        'city': city,
+        'street': street,
+        'house': house,
+      };
+
+  factory OutageAddress.fromJson(Map<String, dynamic> j) => OutageAddress(
+        regionId: j['regionId'] as int,
+        region: j['region'] as String,
+        city: j['city'] as String,
+        street: j['street'] as String,
+        house: j['house'] as String,
+      );
 }
 
-/// Builds schedule rows from a table: row 0 — time intervals, row 1 — queues.
-/// [skip] — number of leading label cells to ignore in each row.
-List<ScheduleRow> _tableRows(List<dom.Element> rows, int skip) {
-  final hours = rows[0].querySelectorAll('td').skip(skip).map(_cellText).toList();
-  final queues = rows[1].querySelectorAll('td').skip(skip).map(_cellQueues).toList();
-  return List.generate(hours.length, (i) {
-    return ScheduleRow(
-      hours: hours[i],
-      queues: i < queues.length ? queues[i] : [],
-    );
+/// Schedule for an address: [today] covers the whole day, [tomorrow] is empty
+/// when no outages are planned for it.
+class Outages {
+  final String queue;
+  final List<ScheduleRow> today;
+  final List<ScheduleRow> tomorrow;
+  final String? notice;
+  const Outages({
+    required this.queue,
+    required this.today,
+    required this.tomorrow,
+    this.notice,
   });
 }
 
-/// Returns every schedule table in [html], in page order
-/// (first — today, second — tomorrow, if published).
-///
-/// Method 1: tables whose first cell is "Години відключення".
-/// Method 2 (fallback): tables without the label, whose first row consists
-/// only of time intervals like "14-30 16-00".
-List<List<ScheduleRow>> parseScheduleTables(String html) {
-  final tables = html_parser.parse(html).querySelectorAll('table');
-
-  final labeled = <List<ScheduleRow>>[];
-  final unlabeled = <List<ScheduleRow>>[];
-
-  for (final table in tables) {
-    final rows = table.querySelectorAll('tr');
-    if (rows.length < 2) continue;
-    final tds0 = rows[0].querySelectorAll('td');
-    if (tds0.isEmpty) continue;
-
-    if (tds0[0].text.contains('Години відключення')) {
-      final parsed = _tableRows(rows, 1);
-      if (parsed.isNotEmpty) labeled.add(parsed);
-    } else if (tds0.every((td) => parseHourRange(_cellText(td)) != null)) {
-      unlabeled.add(_tableRows(rows, 0));
-    }
-  }
-
-  return labeled.isNotEmpty ? labeled : unlabeled;
-}
-
-/// Downloads the page and returns its schedule tables (see [parseScheduleTables]).
-Future<List<List<ScheduleRow>>> parseUZSchedule() async {
-  final client = http.Client();
-  try {
-    final request = http.Request('GET', Uri.parse(_scheduleUrl));
-    request.headers.addAll({
+Future<dynamic> _getJson(String endpoint, Map<String, String> params) async {
+  final resp = await http.get(
+    Uri.parse('$_apiBase/$endpoint').replace(queryParameters: params),
+    headers: {
       'User-Agent':
           'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
-      'Accept':
-          'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7',
-      'Connection': 'keep-alive',
-      'Upgrade-Insecure-Requests': '1',
-      'DNT': '1',
-    });
-
-    final response = await client.send(request);
-    if (response.statusCode != 200) {
-      throw Exception('HTTP error: ${response.statusCode}');
-    }
-
-    final body = await response.stream.bytesToString();
-    final result = parseScheduleTables(body);
-
-    if (result.isEmpty) {
-      throw Exception(tr('Не вдалося знайти таблицю з розкладом відключень',
-          'Не удалось найти таблицу с графиком отключений'));
-    }
-
-    return result;
-  } finally {
-    client.close();
+      'Accept': 'application/json',
+    },
+  );
+  if (resp.statusCode != 200) {
+    throw Exception('HTTP error: ${resp.statusCode}');
   }
+  return jsonDecode(utf8.decode(resp.bodyBytes));
+}
+
+Future<List<({int id, String name})>> fetchRegions() async {
+  final list = await _getJson('regions', {}) as List;
+  return [
+    for (final r in list) (id: r['id'] as int, name: r['name'] as String)
+  ];
+}
+
+Future<List<String>> fetchCities(int regionId) async =>
+    (await _getJson('cities', {'region_id': '$regionId'}) as List)
+        .cast<String>();
+
+Future<List<String>> fetchStreets(int regionId, String city) async =>
+    (await _getJson('streets', {'region_id': '$regionId', 'city': city})
+            as List)
+        .cast<String>();
+
+Future<List<String>> fetchHouses(
+        int regionId, String city, String street) async =>
+    (await _getJson('houses',
+            {'region_id': '$regionId', 'city': city, 'street': street}) as List)
+        .map((h) => h.toString())
+        .toList();
+
+Future<Outages> fetchOutages(OutageAddress a) async {
+  final json = await _getJson('search', {
+    'type': 'all',
+    'region_id': '${a.regionId}',
+    'city': a.city,
+    'street': a.street,
+    'house': a.house,
+  });
+  return parseOutages(json as Map<String, dynamic>, DateTime.now());
+}
+
+// ─── Parsing ──────────────────────────────────────────────────────────────────
+
+const _weekdays = [
+  'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'
+];
+
+String _hm(int min) => '${(min ~/ 60).toString().padLeft(2, '0')}-'
+    '${(min % 60).toString().padLeft(2, '0')}';
+
+/// Off intervals like "07:00-14:00" → rows covering the whole day; the gaps
+/// between them are rows with light. An end of "00:00" means midnight.
+List<ScheduleRow> slotsToRows(List<String> slots, String queue) {
+  int? minutes(String t) {
+    final m = RegExp(r'^(\d{1,2}):(\d{2})$').firstMatch(t.trim());
+    return m == null ? null : int.parse(m[1]!) * 60 + int.parse(m[2]!);
+  }
+
+  final ranges = <(int, int)>[];
+  for (final s in slots) {
+    final p = s.split('-');
+    if (p.length != 2) continue;
+    final a = minutes(p[0]);
+    var b = minutes(p[1]);
+    if (a == null || b == null) continue;
+    if (b == 0) b = 24 * 60;
+    if (b > a) ranges.add((a, b));
+  }
+  ranges.sort((x, y) => x.$1.compareTo(y.$1));
+
+  final rows = <ScheduleRow>[];
+  var t = 0;
+  for (var (a, b) in ranges) {
+    if (b <= t) continue;
+    if (a < t) a = t; // overlap with the previous interval
+    if (a > t) rows.add(ScheduleRow(hours: '${_hm(t)} ${_hm(a)}', queues: []));
+    rows.add(ScheduleRow(hours: '${_hm(a)} ${_hm(b)}', queues: [queue]));
+    t = b;
+  }
+  if (t < 24 * 60) {
+    rows.add(ScheduleRow(hours: '${_hm(t)} ${_hm(24 * 60)}', queues: []));
+  }
+  return rows;
+}
+
+/// Turns a /api/outages/search response into today's and tomorrow's rows,
+/// the way the site does: the schedule is keyed by weekday name.
+Outages parseOutages(Map<String, dynamic> json, DateTime now) {
+  if (json['status'] == 'region_emergency') {
+    return Outages(
+      queue: '',
+      today: [],
+      tomorrow: [],
+      notice: tr('Аварійні відключення в регіоні. Графіки зараз не діють.',
+          'Аварийные отключения в регионе. Графики сейчас не действуют.'),
+    );
+  }
+
+  final queues = [
+    for (final q in (json['queues'] as List? ?? []))
+      if (q is Map && q['rem'] == null) q
+  ];
+  final queue = queues.map((q) => q['number'].toString()).join(', ');
+
+  List<String>? slotsFor(DateTime day) {
+    final key = _weekdays[day.weekday - 1];
+    List<String>? result;
+    for (final q in queues) {
+      final schedule = q['schedule'];
+      if (schedule is Map && schedule[key] is List) {
+        (result ??= []).addAll((schedule[key] as List).cast<String>());
+      }
+    }
+    return result;
+  }
+
+  final tomorrowSlots = slotsFor(DateTime(now.year, now.month, now.day + 1));
+
+  String? notice;
+  switch (json['address_status']) {
+    case 'address_emergency':
+      final end = json['outage_end'];
+      notice = tr('Аварійне відключення за вашою адресою',
+              'Аварийное отключение по вашему адресу') +
+          (json['until_restored'] == true
+              ? tr(' — до відновлення', ' — до восстановления')
+              : end != null
+                  ? tr(' — орієнтовно до $end', ' — ориентировочно до $end')
+                  : '');
+    case 'address_planned':
+      notice = tr(
+          'Планове відключення: ${json['outage_start']} — ${json['outage_end']}',
+          'Плановое отключение: ${json['outage_start']} — ${json['outage_end']}');
+  }
+
+  return Outages(
+    queue: queue,
+    today: slotsToRows(slotsFor(now) ?? [], queue),
+    tomorrow: tomorrowSlots == null ? [] : slotsToRows(tomorrowSlots, queue),
+    notice: notice,
+  );
 }
 
 // ─── Logic helpers ────────────────────────────────────────────────────────────
@@ -213,39 +316,12 @@ bool isCurrentTimeInRange(String hours) {
   return cur >= range.$1 && cur < range.$2;
 }
 
-final _queueRe = RegExp(r'^(\d+)\(([\d,\s]+)\)$');
-
-/// "1(1,2)" → (queue: "1", subs: {"1", "2"}), or null if not in that form.
-({String queue, Set<String> subs})? _splitQueue(String q) {
-  final m = _queueRe.firstMatch(q.trim());
-  if (m == null) return null;
-  final subs = m.group(2)!.split(',').map((s) => s.trim()).where((s) => s.isNotEmpty);
-  return (queue: m.group(1)!, subs: subs.toSet());
-}
-
-/// Exact match, or — with [mergeSub] — same queue number with at least one
-/// common subqueue: "1(1,2)" matches "1(1)", "1(2)" and "1(1,2)".
-bool queueMatches(String selected, String q, {bool mergeSub = false}) {
-  if (q == selected) return true;
-  if (!mergeSub) return false;
-  final a = _splitQueue(selected);
-  final b = _splitQueue(q);
-  return a != null &&
-      b != null &&
-      a.queue == b.queue &&
-      a.subs.intersection(b.subs).isNotEmpty;
-}
-
-PowerStatus slotStatus(String selected, List<String> queues,
-    {bool mergeSub = false}) {
-  return queues.any((q) => queueMatches(selected, q, mergeSub: mergeSub))
-      ? PowerStatus.off
-      : PowerStatus.light;
+PowerStatus slotStatus(String selected, List<String> queues) {
+  return queues.contains(selected) ? PowerStatus.off : PowerStatus.light;
 }
 
 ({PowerStatus status, int remainingSec, bool found}) currentSlotInfo(
-    String selected, List<ScheduleRow> rows,
-    {bool mergeSub = false}) {
+    String selected, List<ScheduleRow> rows) {
   final now = DateTime.now();
   final curMin = now.hour * 60 + now.minute;
   final curSec = now.second;
@@ -256,7 +332,7 @@ PowerStatus slotStatus(String selected, List<String> queues,
     if (curMin >= range.$1 && curMin < range.$2) {
       final remaining = (range.$2 - curMin) * 60 - curSec;
       return (
-        status: slotStatus(selected, row.queues, mergeSub: mergeSub),
+        status: slotStatus(selected, row.queues),
         remainingSec: remaining,
         found: true,
       );
@@ -267,8 +343,7 @@ PowerStatus slotStatus(String selected, List<String> queues,
 
 /// Merges adjacent slots (end of one == start of next) that have the same
 /// status for [selected] into a single slot.
-List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows,
-    {bool mergeSub = false}) {
+List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows) {
   final result = <ScheduleRow>[];
   for (final row in rows) {
     if (result.isNotEmpty) {
@@ -278,8 +353,8 @@ List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows,
       if (a != null &&
           b != null &&
           a.$2 == b.$1 &&
-          slotStatus(selected, prev.queues, mergeSub: mergeSub) ==
-              slotStatus(selected, row.queues, mergeSub: mergeSub)) {
+          slotStatus(selected, prev.queues) ==
+              slotStatus(selected, row.queues)) {
         final start = prev.hours.trim().split(RegExp(r'\s+')).first;
         final end = row.hours.trim().split(RegExp(r'\s+')).last;
         result.last = ScheduleRow(hours: '$start $end', queues: prev.queues);
@@ -287,17 +362,6 @@ List<ScheduleRow> groupRows(String selected, List<ScheduleRow> rows,
       }
     }
     result.add(row);
-  }
-  return result;
-}
-
-List<String> collectQueues(List<ScheduleRow> rows) {
-  final seen = <String>{};
-  final result = <String>[];
-  for (final row in rows) {
-    for (final q in row.queues) {
-      if (q.isNotEmpty && seen.add(q)) result.add(q);
-    }
   }
   return result;
 }
@@ -490,20 +554,26 @@ class HomePage extends StatefulWidget {
 enum _Tab { today, tomorrow, settings }
 
 class _HomePageState extends State<HomePage> {
-  static const String _prefsQueueKey = 'selectedQueue';
+  static const String _prefsAddressKey = 'address';
   static const String _prefsGroupKey = 'groupSlots';
-  static const String _prefsMergeSubKey = 'mergeSubqueues';
 
   List<ScheduleRow> _rows = [];
   List<ScheduleRow> _tomorrowRows = [];
-  List<String> _queues = [];
-  String _selectedQueue = '1(1,2)';
+  OutageAddress? _address;
+  String _queue = '';
+  String? _notice;
   String _updatedTime = '';
   Object? _loadError;
   bool _loading = false;
   bool _groupSlots = false;
-  bool _mergeSub = false;
   _Tab _tab = _Tab.today;
+
+  // Address being picked in settings; saved once a house is chosen.
+  ({int id, String name})? _draftRegion;
+  String? _draftCity;
+  String? _draftStreet;
+  String? _draftHouse;
+  bool _pickerLoading = false;
 
   // Countdown state
   PowerStatus? _countdownStatus;
@@ -527,7 +597,7 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     appLang.addListener(_onLangChanged);
     _startTicker();
-    _restoreQueue().then((_) => _load());
+    _restoreSettings().then((_) => _load());
     _loadAppInfo();
   }
 
@@ -617,47 +687,49 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _restoreQueue() async {
+  Future<void> _restoreSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    final saved = prefs.getString(_prefsQueueKey);
+    final saved = prefs.getString(_prefsAddressKey);
     final group = prefs.getBool(_prefsGroupKey) ?? false;
-    final mergeSub = prefs.getBool(_prefsMergeSubKey) ?? false;
+    OutageAddress? address;
+    try {
+      if (saved != null) {
+        address = OutageAddress.fromJson(
+            jsonDecode(saved) as Map<String, dynamic>);
+      }
+    } catch (_) {
+      // Unreadable saved address — the user picks it again.
+    }
     if (!mounted) return;
     setState(() {
-      if (saved != null) _selectedQueue = saved;
+      if (address != null) _setAddress(address);
       _groupSlots = group;
-      _mergeSub = mergeSub;
     });
+  }
+
+  /// Sets the address and syncs the settings draft with it.
+  void _setAddress(OutageAddress a) {
+    _address = a;
+    _draftRegion = (id: a.regionId, name: a.region);
+    _draftCity = a.city;
+    _draftStreet = a.street;
+    _draftHouse = a.house;
   }
 
   /// Rows as shown: merged into blocks when grouping is on.
   List<ScheduleRow> _view(List<ScheduleRow> rows) =>
-      _groupSlots ? groupRows(_selectedQueue, rows, mergeSub: _mergeSub) : rows;
+      _groupSlots ? groupRows(_queue, rows) : rows;
 
   void _setGroupSlots(bool value) {
     setState(() {
       _groupSlots = value;
-      final info = currentSlotInfo(_selectedQueue, _view(_rows),
-          mergeSub: _mergeSub);
+      final info = currentSlotInfo(_queue, _view(_rows));
       _countdownFound = info.found;
       _countdownStatus = info.found ? info.status : null;
       _remainingSec = info.remainingSec;
     });
     SharedPreferences.getInstance()
         .then((prefs) => prefs.setBool(_prefsGroupKey, value));
-  }
-
-  void _setMergeSub(bool value) {
-    setState(() {
-      _mergeSub = value;
-      final info = currentSlotInfo(_selectedQueue, _view(_rows),
-          mergeSub: _mergeSub);
-      _countdownFound = info.found;
-      _countdownStatus = info.found ? info.status : null;
-      _remainingSec = info.remainingSec;
-    });
-    SharedPreferences.getInstance()
-        .then((prefs) => prefs.setBool(_prefsMergeSubKey, value));
   }
 
   @override
@@ -678,6 +750,10 @@ class _HomePageState extends State<HomePage> {
               '❌ Нет подключения к интернету')
           : tr('❌ Помилка: $err', '❌ Ошибка: $err');
     }
+    if (_address == null) {
+      return tr('Оберіть адресу в налаштуваннях',
+          'Выберите адрес в настройках');
+    }
     if (_updatedTime.isEmpty) return '';
     return tr('Оновлено: $_updatedTime', 'Обновлено: $_updatedTime');
   }
@@ -686,8 +762,7 @@ class _HomePageState extends State<HomePage> {
     _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!mounted) return;
       if (_rows.isEmpty) return;
-      final info = currentSlotInfo(_selectedQueue, _view(_rows),
-          mergeSub: _mergeSub);
+      final info = currentSlotInfo(_queue, _view(_rows));
       setState(() {
         _countdownFound = info.found;
         _countdownStatus = info.found ? info.status : null;
@@ -697,42 +772,49 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _load() async {
-    if (_loading) return;
+    final address = _address;
+    if (_loading || address == null) return;
     setState(() {
       _loading = true;
       _loadError = null;
       _rows = [];
       _tomorrowRows = [];
+      _notice = null;
       _countdownFound = false;
     });
 
+    Outages? outages;
+    Object? error;
     try {
-      final tables = await parseUZSchedule();
-      final rows = tables.first;
-      final tomorrowRows = tables.length > 1 ? tables[1] : <ScheduleRow>[];
-      final queues = collectQueues([...rows, ...tomorrowRows]);
-
-      final info = currentSlotInfo(_selectedQueue, _view(rows),
-          mergeSub: _mergeSub);
-
-      if (!mounted) return;
-      setState(() {
-        _rows = rows;
-        _tomorrowRows = tomorrowRows;
-        _queues = queues;
-        _updatedTime = _nowTime();
-        _loading = false;
-        _countdownFound = info.found;
-        _countdownStatus = info.found ? info.status : null;
-        _remainingSec = info.remainingSec;
-      });
+      outages = await fetchOutages(address);
     } catch (err) {
-      if (!mounted) return;
-      setState(() {
-        _loading = false;
-        _loadError = err;
-      });
+      error = err;
     }
+    if (!mounted) return;
+
+    // The address was changed while loading — load the new one instead.
+    if (!identical(address, _address)) {
+      _loading = false;
+      _load();
+      return;
+    }
+
+    setState(() {
+      _loading = false;
+      if (outages == null) {
+        _loadError = error;
+        return;
+      }
+      _queue = outages.queue;
+      _rows = outages.today;
+      _tomorrowRows = outages.tomorrow;
+      _notice = outages.notice;
+      _updatedTime = _nowTime();
+      final info = currentSlotInfo(_queue, _view(_rows));
+      _countdownFound = info.found;
+      _countdownStatus = info.found ? info.status : null;
+      _remainingSec = info.remainingSec;
+    });
   }
 
   String _nowTime() {
@@ -741,21 +823,92 @@ class _HomePageState extends State<HomePage> {
         '${now.minute.toString().padLeft(2, '0')}';
   }
 
-  void _selectQueue(String q) {
+  /// Loads a list for the address picker and lets the user choose from it.
+  Future<T?> _pickFrom<T>(String title, Future<List<T>> Function() load,
+      String Function(T) label) async {
+    if (_pickerLoading) return null;
+    setState(() => _pickerLoading = true);
+    List<T> items;
+    try {
+      items = await load();
+    } catch (err) {
+      if (mounted) {
+        setState(() => _pickerLoading = false);
+        _showSnack(isNetworkError(err)
+            ? tr('❌ Немає підключення до інтернету',
+                '❌ Нет подключения к интернету')
+            : tr('❌ Помилка: $err', '❌ Ошибка: $err'));
+      }
+      return null;
+    }
+    if (!mounted) return null;
+    setState(() => _pickerLoading = false);
+    return showDialog<T>(
+      context: context,
+      builder: (_) => _PickerDialog<T>(title: title, items: items, label: label),
+    );
+  }
+
+  Future<void> _pickRegion() async {
+    final r = await _pickFrom(tr('Область', 'Область'), fetchRegions,
+        (r) => r.name);
+    if (r == null || !mounted) return;
+    if (r.id == _draftRegion?.id) return;
     setState(() {
-      _selectedQueue = q;
-      final info = currentSlotInfo(q, _view(_rows),
-          mergeSub: _mergeSub);
-      _countdownFound = info.found;
-      _countdownStatus = info.found ? info.status : null;
-      _remainingSec = info.remainingSec;
+      _draftRegion = r;
+      _draftCity = _draftStreet = _draftHouse = null;
     });
-    SharedPreferences.getInstance()
-        .then((prefs) => prefs.setString(_prefsQueueKey, q));
+  }
+
+  Future<void> _pickCity() async {
+    final region = _draftRegion;
+    if (region == null) return;
+    final city = await _pickFrom(tr('Місто', 'Город'),
+        () => fetchCities(region.id), (s) => s);
+    if (city == null || !mounted) return;
+    if (city == _draftCity) return;
+    setState(() {
+      _draftCity = city;
+      _draftStreet = _draftHouse = null;
+    });
+  }
+
+  Future<void> _pickStreet() async {
+    final region = _draftRegion, city = _draftCity;
+    if (region == null || city == null) return;
+    final street = await _pickFrom(tr('Вулиця', 'Улица'),
+        () => fetchStreets(region.id, city), (s) => s);
+    if (street == null || !mounted) return;
+    if (street == _draftStreet) return;
+    setState(() {
+      _draftStreet = street;
+      _draftHouse = null;
+    });
+  }
+
+  Future<void> _pickHouse() async {
+    final region = _draftRegion, city = _draftCity, street = _draftStreet;
+    if (region == null || city == null || street == null) return;
+    final house = await _pickFrom(tr('Будинок', 'Дом'),
+        () => fetchHouses(region.id, city, street), (s) => s);
+    if (house == null || !mounted) return;
+    final address = OutageAddress(
+        regionId: region.id,
+        region: region.name,
+        city: city,
+        street: street,
+        house: house);
+    setState(() {
+      _setAddress(address);
+      _tab = _Tab.today;
+    });
+    SharedPreferences.getInstance().then((prefs) =>
+        prefs.setString(_prefsAddressKey, jsonEncode(address.toJson())));
+    _load();
   }
 
   Future<void> _openSite() async {
-    final ok = await launchUrl(Uri.parse(_scheduleUrl),
+    final ok = await launchUrl(Uri.parse(_siteUrl),
         mode: LaunchMode.externalApplication);
     if (!ok && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -945,7 +1098,11 @@ class _HomePageState extends State<HomePage> {
                 borderRadius: BorderRadius.circular(20),
               ),
               child: Text(
-                tr('Група $_selectedQueue', 'Группа $_selectedQueue'),
+                _address == null
+                    ? tr('Оберіть адресу', 'Выберите адрес')
+                    : _queue.isEmpty
+                        ? '${_address!.city}, ${_address!.street}, ${_address!.house}'
+                        : tr('Черга $_queue', 'Очередь $_queue'),
                 style: const TextStyle(
                   color: Color(0xFFFFFFFF),
                   fontSize: 13,
@@ -962,7 +1119,6 @@ class _HomePageState extends State<HomePage> {
   // ── Settings ──
 
   Widget _buildSettings() {
-    final options = {..._queues, _selectedQueue}.toList()..sort();
     final dark = themeMode.value == ThemeMode.dark;
     final ru = appLang.value == AppLang.ru;
     // Builder: context below the Scaffold, so the bottom padding includes the
@@ -973,15 +1129,21 @@ class _HomePageState extends State<HomePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _settingsCard(tr('Оберіть групу', 'Выберите группу'), [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: options
-                  .map((q) =>
-                      _chip(q, q == _selectedQueue, () => _selectQueue(q)))
-                  .toList(),
-            ),
+          _settingsCard(tr('Адреса', 'Адрес'), [
+            _addressField(tr('Область', 'Область'), _draftRegion?.name,
+                _pickRegion),
+            _addressField(tr('Місто', 'Город'), _draftCity,
+                _draftRegion == null ? null : _pickCity),
+            _addressField(tr('Вулиця', 'Улица'), _draftStreet,
+                _draftCity == null ? null : _pickStreet),
+            _addressField(tr('Будинок', 'Дом'), _draftHouse,
+                _draftStreet == null ? null : _pickHouse),
+            if (_pickerLoading)
+              LinearProgressIndicator(
+                color: c.primary,
+                backgroundColor: c.primaryBg,
+                borderRadius: BorderRadius.circular(4),
+              ),
           ]),
           const SizedBox(height: 12),
           _settingsCard(tr('Групувати час', 'Группировать время'), [
@@ -993,20 +1155,6 @@ class _HomePageState extends State<HomePage> {
                     () => _setGroupSlots(true)),
                 _chip(tr('Вимк.', 'Выкл.'), !_groupSlots,
                     () => _setGroupSlots(false)),
-              ],
-            ),
-          ]),
-          const SizedBox(height: 12),
-          _settingsCard(tr("Об'єднувати час підчерги",
-              'Объединять время подочереди'), [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _chip(tr('Увімк.', 'Вкл.'), _mergeSub,
-                    () => _setMergeSub(true)),
-                _chip(tr('Вимк.', 'Выкл.'), !_mergeSub,
-                    () => _setMergeSub(false)),
               ],
             ),
           ]),
@@ -1105,6 +1253,47 @@ class _HomePageState extends State<HomePage> {
           const SizedBox(height: 12),
           ...children,
         ],
+      ),
+    );
+  }
+
+  /// One step of the address: label and value; disabled when [onTap] is null.
+  Widget _addressField(String label, String? value, VoidCallback? onTap) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: GestureDetector(
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: c.primaryBg.withAlpha(onTap == null ? 90 : 255),
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(label,
+                        style: TextStyle(color: c.subtext, fontSize: 11)),
+                    const SizedBox(height: 2),
+                    Text(
+                      value ?? '—',
+                      style: TextStyle(
+                        color: c.text,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.expand_more_rounded,
+                  color: onTap == null ? c.subtext : c.primary),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -1258,12 +1447,32 @@ class _HomePageState extends State<HomePage> {
   // ── Status bar ──
 
   Widget _buildStatusBar() {
+    final notice = _notice;
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 4),
-      child: Text(
-        _statusText,
-        style: TextStyle(color: c.subtext, fontSize: 11),
-        textAlign: TextAlign.center,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            _statusText,
+            style: TextStyle(color: c.subtext, fontSize: 11),
+            textAlign: TextAlign.center,
+          ),
+          if (notice != null)
+            Container(
+              margin: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: c.redBg,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Text(
+                '⚠️ $notice',
+                style: TextStyle(
+                    color: c.red, fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -1295,8 +1504,7 @@ class _HomePageState extends State<HomePage> {
         Expanded(
           child: _ScheduleListView(
             rows: rows,
-            selectedQueue: _selectedQueue,
-            mergeSub: _mergeSub,
+            selectedQueue: _queue,
             currentIdx: currentIdx,
           ),
         ),
@@ -1313,8 +1521,7 @@ class _HomePageState extends State<HomePage> {
       return Padding(
         padding: EdgeInsets.fromLTRB(20, 40, 20, 0),
         child: Text(
-          tr('Графік на завтра ще не опубліковано',
-              'График на завтра ещё не опубликован'),
+          tr('Відключення не заплановані', 'Отключения не запланированы'),
           textAlign: TextAlign.center,
           style: TextStyle(color: c.subtext, fontSize: 15),
         ),
@@ -1338,11 +1545,76 @@ class _HomePageState extends State<HomePage> {
         Expanded(
           child: _ScheduleListView(
             rows: _view(_tomorrowRows),
-            selectedQueue: _selectedQueue,
-            mergeSub: _mergeSub,
+            selectedQueue: _queue,
             currentIdx: -1,
             highlightCurrent: false,
           ),
+        ),
+      ],
+    );
+  }
+}
+
+// ─── Picker dialog with search ────────────────────────────────────────────────
+
+class _PickerDialog<T> extends StatefulWidget {
+  final String title;
+  final List<T> items;
+  final String Function(T) label;
+
+  const _PickerDialog(
+      {required this.title, required this.items, required this.label});
+
+  @override
+  State<_PickerDialog<T>> createState() => _PickerDialogState<T>();
+}
+
+class _PickerDialogState<T> extends State<_PickerDialog<T>> {
+  String _filter = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final f = _filter.toLowerCase();
+    final items = widget.items
+        .where((i) => widget.label(i).toLowerCase().contains(f))
+        .toList();
+    return AlertDialog(
+      backgroundColor: c.card,
+      title: Text(widget.title, style: TextStyle(color: c.text)),
+      contentPadding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      content: SizedBox(
+        width: double.maxFinite,
+        height: 420,
+        child: Column(
+          children: [
+            if (widget.items.length > 8)
+              TextField(
+                autofocus: true,
+                style: TextStyle(color: c.text),
+                decoration: InputDecoration(
+                  hintText: tr('Пошук', 'Поиск'),
+                  prefixIcon: const Icon(Icons.search_rounded),
+                ),
+                onChanged: (v) => setState(() => _filter = v),
+              ),
+            Expanded(
+              child: ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (_, i) => ListTile(
+                  title: Text(widget.label(items[i]),
+                      style: TextStyle(color: c.text)),
+                  onTap: () => Navigator.pop(context, items[i]),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(tr('Скасувати', 'Отмена')),
         ),
       ],
     );
@@ -1354,14 +1626,12 @@ class _HomePageState extends State<HomePage> {
 class _ScheduleListView extends StatefulWidget {
   final List<ScheduleRow> rows;
   final String selectedQueue;
-  final bool mergeSub;
   final int currentIdx;
   final bool highlightCurrent;
 
   const _ScheduleListView({
     required this.rows,
     required this.selectedQueue,
-    required this.mergeSub,
     required this.currentIdx,
     this.highlightCurrent = true,
   });
@@ -1419,8 +1689,7 @@ class _ScheduleListViewState extends State<_ScheduleListView> {
       itemExtent: _cardHeight,
       itemBuilder: (_, i) {
         final row = widget.rows[i];
-        final status = slotStatus(widget.selectedQueue, row.queues,
-            mergeSub: widget.mergeSub);
+        final status = slotStatus(widget.selectedQueue, row.queues);
         final isCurrent =
             widget.highlightCurrent && isCurrentTimeInRange(row.hours);
         return _TimeCard(hours: row.hours, status: status, isCurrent: isCurrent);
